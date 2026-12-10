@@ -50,6 +50,7 @@ class RepoPaths:
     blob_shard_root: Path
     pkg_tmp_dir: Path
     snap_dir: Path
+    snapshot_layers_dir: Path
     meta_dir: Path
     state_file: Path
     lock_file: Path
@@ -63,6 +64,7 @@ class RepoPaths:
         index_dir = root / "index"
         pkg_dir = root / "packages"
         snap_dir = root / "snapshots"
+        snapshot_layers_dir = snap_dir / ".layers"
         meta_dir = root / "meta"
         recovery_dir = root / "recovery"
         for d in (
@@ -73,6 +75,7 @@ class RepoPaths:
             pkg_dir,
             pkg_dir / "tmp",
             snap_dir,
+            snapshot_layers_dir,
             meta_dir,
             recovery_dir,
         ):
@@ -88,6 +91,7 @@ class RepoPaths:
             blob_shard_root=pkg_dir,
             pkg_tmp_dir=pkg_dir / "tmp",
             snap_dir=snap_dir,
+            snapshot_layers_dir=snapshot_layers_dir,
             meta_dir=meta_dir,
             state_file=meta_dir / "state.json",
             lock_file=meta_dir / "repo.lock",
@@ -439,6 +443,15 @@ class SnapshotStore:
         return out
 
     def delete(self, snap_id: str) -> bool:
+        # Guard against path traversal via snapshot id (mirrors manifest_path).
+        if (
+            not isinstance(snap_id, str)
+            or "/" in snap_id
+            or "\\" in snap_id
+            or ".." in snap_id
+            or not snap_id.startswith("snap-")
+        ):
+            raise FileNotFoundError(snap_id)
         d = self.paths.snap_dir / snap_id
         if not d.is_dir():
             return False

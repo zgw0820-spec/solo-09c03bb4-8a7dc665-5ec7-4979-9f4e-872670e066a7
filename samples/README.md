@@ -9,6 +9,11 @@
 - 校验失败的残缺包 `broken@1.0.0`，以及依赖它而被级联拒绝的 `downstream@1.0.0`；
 - 压实临时段 `index/*.tmp`、暂存包 `packages/tmp/*.part`、无引用孤儿 blob；
 - 伪版次指针 `meta/state.json`（rev=99）。
+- 快照异常盘面：完好的旧版 v1 全量快照 `snapshots/snap-000004-legacy01/` 与完好的
+  v2 增量快照 `snapshots/snap-000004-v2good02/`（共享层
+  `snapshots/.layers/layer-000004-a1b2c3d4.idx`）；半写截断的
+  `snap-000005-halfwrite/`、只剩 `.tmp` 残件的 `snap-000006-tmponly/`、引用损坏锚点层
+  的 `snap-000007-badsnap/` 与坏层 `layer-000007-badlayer.idx`。
 
 ## 预期恢复结果
 
@@ -16,7 +21,9 @@
 - 有效集合：`base@1.0.0`、`util@1.0.0`（依赖 base）、`app@1.0.0`（依赖 util+base）、
   `tool@2.0.0`；
 - 拒绝：`rev=5 package_checksum_failed`、`rev=6 DEPENDENCY_CLOSURE_VIOLATION`；
-- 清除：4 个坏/孤儿/被拒 blob、3 类残件；原始 WAL 隔离到 `wal/quarantine/`。
+- 清除：4 个坏/孤儿/被拒 blob、索引/暂存残件，以及 3 个损坏快照目录和 1 个坏锚点层；
+  两个完好快照（`snap-000004-legacy01` v1 与 `snap-000004-v2good02` v2）保留，
+  其闭包解析与包字节在重复恢复后不变；原始 WAL 隔离到 `wal/quarantine/`。
 
 ## 演练方式
 

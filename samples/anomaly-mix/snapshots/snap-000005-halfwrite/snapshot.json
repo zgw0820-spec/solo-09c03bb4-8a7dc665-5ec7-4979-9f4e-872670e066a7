@@ -1,0 +1,1 @@
+{"fmt":"artrepo-snapshot/2","snapshot_id":"snap-000005-halfwrite","revision":5,"package_count":1,"anchor":{"layer":"layer-000005-x.idx"},"changes":[{"op":"put","record":{"name":"half","version":"1.0.0",

@@ -26,6 +26,15 @@ from .storage import RepoPaths, atomic_write_json
 from .wal import encode_envelope
 
 
+def _json_compact(obj: dict) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+
+
+def _jsonl_fixture(obj: dict) -> str:
+    return _json_compact(obj) + "\n"
+
+
 # Fixed payloads (deliberately small but distinct).
 BASE_BODY = b"BASE-PACKAGE-BODY-v1.0.0\n" * 12
 UTIL_BODY = b"UTIL-PACKAGE-BODY-v1.0.0-dep-base\n" * 12
@@ -208,6 +217,96 @@ def build_anomaly_sample(out: str | Path) -> dict[str, Any]:
     atomic_write_json(paths.state_file, {"rev": 99, "tx_count": 99,
                                          "format": "artrepo-state/1"})
 
+    # ---- snapshot volume: old-format good snapshot -----------------------
+    # A pristine v1 (self-contained full manifest) snapshot at revision 4
+    # pinning exactly the four kept packages (old-volume compatibility).
+    good_v1_sid = "snap-000004-legacy01"
+    good_v1_dir = paths.snap_dir / good_v1_sid
+    good_v1_dir.mkdir(parents=True, exist_ok=True)
+    good_four = sorted([base, util, app, tool], key=lambda r: r.coord)
+    atomic_write_json(good_v1_dir / "manifest.json", {
+        "fmt": "artrepo-snapshot/1",
+        "snapshot_id": good_v1_sid,
+        "revision": 4,
+        "label": "legacy-pin",
+        "created_at": "2026-01-01T00:00:00Z",
+        "packages": [r.to_dict() for r in good_four],
+    })
+    atomic_write_json(good_v1_dir / "meta.json", {
+        "snapshot_id": good_v1_sid, "revision": 4, "package_count": 4,
+    })
+
+    # ---- snapshot volume: good v2 delta snapshot + shared layer ----------
+    good_layer_name = "layer-000004-a1b2c3d4.idx"
+    good_layer_path = paths.snapshot_layers_dir / good_layer_name
+    good_layer_lines = [_jsonl_fixture({
+        "fmt": "artrepo-snapshot-layer/1", "type": "layer-meta",
+        "layer_id": "layer-000004-a1b2c3d4", "rev": 4, "package_count": 4,
+        "created_at": "2026-01-01T00:00:00Z",
+    })]
+    for rec in good_four:
+        good_layer_lines.append(_jsonl_fixture({
+            "fmt": "artrepo-snapshot-layer/1", "type": "package",
+            "rev": 4, "record": rec.to_dict(),
+        }))
+    good_layer_path.write_text("".join(good_layer_lines), encoding="utf-8")
+
+    good_v2_sid = "snap-000004-v2good02"
+    good_v2_dir = paths.snap_dir / good_v2_sid
+    good_v2_dir.mkdir(parents=True, exist_ok=True)
+    (good_v2_dir / "snapshot.json").write_text(_json_compact({
+        "fmt": "artrepo-snapshot/2",
+        "snapshot_id": good_v2_sid,
+        "revision": 4,
+        "label": "delta-pin",
+        "created_at": "2026-01-01T00:00:00Z",
+        "package_count": 4,
+        "storage": "delta",
+        "anchor": {"layer": good_layer_name, "revision": 4},
+        "changes": [],
+    }), encoding="utf-8")
+
+    # ---- snapshot volume: half-written / broken snapshots (residuals) ----
+    half_sid = "snap-000005-halfwrite"
+    half_dir = paths.snap_dir / half_sid
+    half_dir.mkdir(parents=True, exist_ok=True)
+    # Truncated v2 document (mid-JSON) -> JSON parse failure -> whole dir purged.
+    (half_dir / "snapshot.json").write_text(
+        '{"fmt":"artrepo-snapshot/2","snapshot_id":"' + half_sid +
+        '","revision":5,"package_count":1,"anchor":{"layer":"layer-000005-x.idx"},'
+        '"changes":[{"op":"put","record":{"name":"half","version":"1.0.0",',
+        encoding="utf-8")
+    (half_dir / "meta.json").write_text(
+        '{"snapshot_id":"' + half_sid + '","revision":5,', encoding="utf-8")
+
+    # A snapshot directory containing only an atomic-write temp leftover.
+    tmp_only_sid = "snap-000006-tmponly"
+    tmp_only_dir = paths.snap_dir / tmp_only_sid
+    tmp_only_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_only_dir / ".snapshot.json.tmp-deadbeef").write_bytes(b'{"partial":')
+
+    # A corrupt anchor layer plus the v2 snapshot referencing it: both must be
+    # removed (the snapshot is not intact without a readable anchor).
+    bad_layer_name = "layer-000007-badlayer.idx"
+    (paths.snapshot_layers_dir / bad_layer_name).write_text(
+        '{"fmt":"artrepo-snapshot-layer/1","type":"layer-meta","rev":7,'
+        '"package_count":1}\n'
+        '{"fmt":"artrepo-snapshot-layer/1","type":"package","rev":7,'
+        '"record":{"name":"x","version":"1.0.0","dependencies":[],"sha256":',
+        encoding="utf-8")
+    bad_v2_sid = "snap-000007-badsnap"
+    bad_v2_dir = paths.snap_dir / bad_v2_sid
+    bad_v2_dir.mkdir(parents=True, exist_ok=True)
+    (bad_v2_dir / "snapshot.json").write_text(_json_compact({
+        "fmt": "artrepo-snapshot/2",
+        "snapshot_id": bad_v2_sid,
+        "revision": 7,
+        "package_count": 1,
+        "storage": "delta",
+        "anchor": {"layer": bad_layer_name, "revision": 7},
+        "changes": [],
+    }), encoding="utf-8")
+
     expected = {
         "sample": "anomaly-mix",
         "generator": "artrepo.fixtures.build_anomaly_sample",
@@ -233,6 +332,14 @@ def build_anomaly_sample(out: str | Path) -> dict[str, Any]:
             "index/seg-000009.idx.tmp",
             "index/compact-000003.tmp",
             "packages/tmp/stage-leftover-0001.part",
+            "snapshots/snap-000005-halfwrite",
+            "snapshots/snap-000006-tmponly",
+            "snapshots/snap-000007-badsnap",
+            "snapshots/.layers/layer-000007-badlayer.idx",
+        ],
+        "kept_snapshots": [
+            "snap-000004-legacy01",
+            "snap-000004-v2good02",
         ],
         "wal_bytes": len(stream),
     }

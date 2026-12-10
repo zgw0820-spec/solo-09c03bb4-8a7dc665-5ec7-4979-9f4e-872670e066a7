@@ -254,8 +254,50 @@ def phase_a(tmp: Path) -> None:
         for rec in closure:
             ok, problem = engine.packages.verify(rec.sha256, rec.size)
             check(ok, f"recovered blob verify {rec.name}@{rec.version}: {problem or 'ok'}")
+
+        # --- snapshot anomaly surface: good v1/v2 snapshots survive,
+        #     half-written / broken-anchor snapshots are purged ----------
+        good_v1 = "snap-000004-legacy01"
+        good_v2 = "snap-000004-v2good02"
+        check((sample / "snapshots" / good_v1 / "manifest.json").exists(),
+              "valid legacy v1 full-manifest snapshot retained by recovery")
+        check((sample / "snapshots" / good_v2 / "snapshot.json").exists(),
+              "valid v2 delta snapshot retained by recovery")
+        check((sample / "snapshots" / ".layers" / "layer-000004-a1b2c3d4.idx").exists(),
+              "shared v2 anchor layer retained")
+        check(not (sample / "snapshots" / "snap-000005-halfwrite").exists(),
+              "half-written snapshot directory purged")
+        check(not (sample / "snapshots" / "snap-000006-tmponly").exists(),
+              "temp-only snapshot directory purged")
+        check(not (sample / "snapshots" / "snap-000007-badsnap").exists(),
+              "snapshot with corrupt anchor layer purged")
+        check(not (sample / "snapshots" / ".layers" / "layer-000007-badlayer.idx").exists(),
+              "corrupt anchor layer removed")
+        pinned_snaps = set(rep1.get("snapshots_pinned", []))
+        check({good_v1, good_v2} <= pinned_snaps,
+              f"recovery snapshot pin list keeps both intact snapshots: {sorted(pinned_snaps)}")
+        invalid_ids = {s.get("snapshot_id") for s in rep1.get("invalid_snapshots", [])}
+        check({"snap-000005-halfwrite", "snap-000006-tmponly", "snap-000007-badsnap"} <= invalid_ids,
+              f"recovery reports every malformed snapshot: {sorted(i for i in invalid_ids if i)}")
+        for sid in (good_v1, good_v2):
+            sres = engine.resolve_snapshot(sid, "app", "1.0.0")
+            check([(p["name"], p["version"]) for p in sres["order"]] ==
+                  [("base", "1.0.0"), ("util", "1.0.0"), ("app", "1.0.0")],
+                  f"recovered snapshot {sid} parses and resolves the fixed closure")
+            srec = engine.snapshot_record(sid, "tool", "2.0.0")
+            sbytes = engine.blob_path_for(srec).read_bytes()
+            check(hashlib.sha256(sbytes).hexdigest() == srec.sha256,
+                  f"recovered snapshot {sid} serves original package bytes")
     finally:
         engine.close()
+
+    # Repeated standalone recovery after the Engine released its lock keeps
+    # the same valid snapshot set and reports no invalid snapshots.
+    r3 = recover_repo(sample)
+    check(sorted(r3.report.snapshots_pinned) == sorted([good_v1, good_v2]),
+          "repeated recovery keeps the same valid snapshot set")
+    check(r3.report.invalid_snapshots == [],
+          "second standalone recovery has no invalid snapshots")
 
     # CLI path (same entrypoint style as the container CMD) on a fresh sample.
     cli_sample = tmp / "cli-sample"
@@ -360,6 +402,16 @@ def phase_b(tmp: Path) -> None:
               "snapshot manifest is the complete revision-2 catalog")
         sid_old = snap_old["snapshot_id"]
         check(sid_old.startswith("snap-000002-"), f"snapshot id encodes revision: {sid_old}")
+        check(snap_old.get("storage") == "delta",
+              f"new snapshots are served as delta views (storage={snap_old.get('storage')})")
+        old_snap_dir = live / "snapshots" / sid_old
+        check((old_snap_dir / "snapshot.json").exists()
+              and not (old_snap_dir / "manifest.json").exists(),
+              "new snapshot persists a compact v2 delta document (no full manifest copy)")
+        layer_files = list((live / "snapshots" / ".layers").glob("layer-*.idx"))
+        check(len(layer_files) == 1,
+              f"one shared anchor layer backs the first delta snapshot: "
+              f"{[p.name for p in layer_files]}")
 
         # --- new chain + withdraw old chain in ONE atomic batch (rev3) ----
         new_lib = b"NEW-LIB-BYTES-" + b"12345678" * 64

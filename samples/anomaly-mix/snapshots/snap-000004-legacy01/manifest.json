@@ -1,0 +1,51 @@
+{
+  "created_at": "2026-01-01T00:00:00Z",
+  "fmt": "artrepo-snapshot/1",
+  "label": "legacy-pin",
+  "packages": [
+    {
+      "dependencies": [
+        {
+          "name": "util",
+          "version": "1.0.0"
+        },
+        {
+          "name": "base",
+          "version": "1.0.0"
+        }
+      ],
+      "name": "app",
+      "sha256": "28332e10e9d5895f5b6aa016586447904c25bc49ed268902cd9193578eb654f8",
+      "size": 608,
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [],
+      "name": "base",
+      "sha256": "76a17011901ca057d02bd07452b7ea4ce10f3f6a31483ab73049c83934203196",
+      "size": 300,
+      "version": "1.0.0"
+    },
+    {
+      "dependencies": [],
+      "name": "tool",
+      "sha256": "39277b4cfdec4ba4fe796bd36b387d7f90a102603d4de5f7c63221cf0bf7ee22",
+      "size": 396,
+      "version": "2.0.0"
+    },
+    {
+      "dependencies": [
+        {
+          "name": "base",
+          "version": "1.0.0"
+        }
+      ],
+      "name": "util",
+      "sha256": "eea72670e67ff7288b14207dd589480b93d86cedc65feb1fb27439fbd40c5ec6",
+      "size": 408,
+      "version": "1.0.0"
+    }
+  ],
+  "revision": 4,
+  "snapshot_id": "snap-000004-legacy01"
+}

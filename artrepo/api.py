@@ -39,7 +39,9 @@ class RepoHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-ArtRepo-Revision", str(self.engine.health()["revision"]))
+        # The revision header is a cheap integer read; the full health summary
+        # materialises the active catalog and is only needed by /healthz.
+        self.send_header("X-ArtRepo-Revision", str(self.engine.revision))
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)

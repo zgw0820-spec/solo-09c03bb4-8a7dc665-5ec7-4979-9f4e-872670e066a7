@@ -39,12 +39,12 @@ from typing import Any
 
 from .model import BatchRejected, PackageRecord, coord_key
 from .state import Generation, RepoState, fingerprint_request, intents_from_envelope
+from .snapshots import purge_scan_residuals, scan_snapshots
 from .storage import (
     IndexLog,
     PackageStore,
     RepoLock,
     RepoPaths,
-    SnapshotStore,
     atomic_write_bytes,
     atomic_write_json,
     clean_temp_files,
@@ -72,6 +72,7 @@ class RecoveryReport:
     removed_files: list[str] = field(default_factory=list)
     gc: dict[str, Any] = field(default_factory=dict)
     snapshots_pinned: list[str] = field(default_factory=list)
+    invalid_snapshots: list[dict[str, Any]] = field(default_factory=list)
     quarantine: str | None = None
     canonicalized_wal: bool = False
 
@@ -94,6 +95,7 @@ class RecoveryReport:
             "removed_files": self.removed_files,
             "gc": self.gc,
             "snapshots_pinned": self.snapshots_pinned,
+            "invalid_snapshots": self.invalid_snapshots,
             "quarantine": self.quarantine,
             "canonicalized_wal": self.canonicalized_wal,
         }
@@ -106,22 +108,29 @@ class RecoveryResult:
     envelopes: list[dict[str, Any]] = field(default_factory=list)
 
 
-def _load_snapshot_pins(paths: RepoPaths) -> tuple[list[str], set[str], list[dict[str, Any]]]:
-    ids: list[str] = []
+def _load_snapshot_state(
+    paths: RepoPaths,
+) -> tuple[list[str], set[str], list[dict[str, Any]], list[str]]:
+    """Scan snapshot volume, purge non-intact artifacts, return pin state.
+
+    Returns ``(valid_snapshot_ids, pinned_shas, invalid_reports, removed_paths)``.
+
+    Every structurally intact snapshot is kept untouched (v1 full manifests or
+    v2 delta documents with a readable shared anchor).  Half-written JSON,
+    truncated delta/layer files, directories without a snapshot document and
+    layers no valid snapshot references are removed as recovery residuals.
+    """
+    scan = scan_snapshots(paths)
+    removed = purge_scan_residuals(paths, scan)
+    ids = [v.sid for v in scan.views]
     pins: set[str] = set()
-    invalid: list[dict[str, Any]] = []
-    store = SnapshotStore(paths)
-    for sid in store.list_snapshot_ids():
-        try:
-            manifest = store.load_manifest(sid)
-            for p in manifest.get("packages", []):
-                sha = p.get("sha256")
-                if isinstance(sha, str):
-                    pins.add(sha)
-            ids.append(sid)
-        except (OSError, json.JSONDecodeError, KeyError) as exc:
-            invalid.append({"snapshot_id": sid, "error": str(exc)})
-    return ids, pins, invalid
+    for view in scan.views:
+        pins |= view.pinned_shas()
+    invalid = list(scan.invalid)
+    for path, error in scan.corrupt_layers:
+        invalid.append({"snapshot_id": path.relative_to(paths.root).as_posix(),
+                        "error": f"corrupt layer: {error}"})
+    return ids, pins, invalid, removed
 
 
 def _find_latest_base(paths: RepoPaths) -> tuple[Path, int, list[PackageRecord]] | None:
@@ -194,7 +203,7 @@ def _recover_locked(paths: RepoPaths) -> RecoveryResult:
             })
     candidates.sort(key=lambda t: (t[0], t[1]))
 
-    snap_ids, pinned_shas, invalid_snaps = _load_snapshot_pins(paths)
+    snap_ids, pinned_shas, invalid_snaps, snap_removed = _load_snapshot_state(paths)
 
     # 2) Anchor on a compacted base segment when one exists.
     base = _find_latest_base(paths)
@@ -298,7 +307,7 @@ def _recover_locked(paths: RepoPaths) -> RecoveryResult:
     atomic_write_bytes(paths.wal_file, canonical_bytes, tmp_prefix="wal.log.rebuild")
 
     # 5) Deterministic index handling.
-    removed_files: list[str] = []
+    removed_files: list[str] = list(snap_removed)
     index = IndexLog(paths)
     if mode == "wal-only":
         # Rebuild one sealed event segment from every accepted transaction and
@@ -367,12 +376,12 @@ def _recover_locked(paths: RepoPaths) -> RecoveryResult:
         rejected_transactions=rejected_tx,
         removed_files=sorted(set(removed_files)),
         gc={**gc, "removed_blobs": removed_blobs},
-        snapshots_pinned=snap_ids, quarantine=quarantine_name,
+        snapshots_pinned=snap_ids,
+        invalid_snapshots=invalid_snaps,
+        quarantine=quarantine_name,
         canonicalized_wal=canonicalized,
     )
     report_dict = report.to_dict()
-    if invalid_snaps:
-        report_dict["invalid_snapshots"] = invalid_snaps
     atomic_write_json(paths.report_file, report_dict)
 
     return RecoveryResult(report=report, state=state, envelopes=accepted_envs)

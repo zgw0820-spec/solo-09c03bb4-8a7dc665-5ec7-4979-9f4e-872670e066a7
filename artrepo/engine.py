@@ -5,7 +5,6 @@ import secrets
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +21,16 @@ from .model import (
     valid_txid,
 )
 from .recovery import recover_repo
+from .snapshots import (
+    MAX_DELTA_CHANGES,
+    LayerStore,
+    SnapshotView,
+    catalog_changes,
+    scan_snapshots,
+    validate_snapshot_id,
+    write_v2_doc,
+    utc_now,
+)
 from .state import (
     RepoState,
     fingerprint_request,
@@ -40,23 +49,38 @@ from .storage import (
 from .wal import append_envelope, make_envelope, scan_file
 
 
-@dataclass
 class Snapshot:
-    id: str
-    manifest: dict[str, Any]
-    pins: set[str] = field(default_factory=set)
+    """A live read-only snapshot handle backed by a :class:`SnapshotView`.
+
+    The full v1-shaped manifest is materialised on demand (for the HTTP
+    contract and legacy callers); the hot resolve/record paths use the
+    O(delta) overlay view and never materialise the whole catalog.
+    """
+
+    def __init__(self, sid: str, view: SnapshotView):
+        self.id = sid
+        self.view = view
 
     @property
     def revision(self) -> int:
-        return int(self.manifest["revision"])
+        return self.view.revision
+
+    @property
+    def manifest(self) -> dict[str, Any]:
+        return self.view.materialize_manifest()
+
+    @property
+    def pins(self) -> set[str]:
+        return self.view.pinned_shas()
 
     def descriptor(self) -> dict[str, Any]:
         return {
             "snapshot_id": self.id,
             "revision": self.revision,
-            "label": self.manifest.get("label", ""),
-            "created_at": self.manifest.get("created_at"),
-            "package_count": len(self.manifest.get("packages", [])),
+            "label": self.view.label,
+            "created_at": self.view.created_at,
+            "package_count": self.view.package_count,
+            "storage": "full" if self.view.fmt == "v1" else "delta",
         }
 
 
@@ -69,7 +93,12 @@ class Engine:
         self.packages = PackageStore(self.paths)
         self.index = IndexLog(self.paths)
         self.snap_store = SnapshotStore(self.paths)
+        self.layer_store = LayerStore(self.paths)
         self.snapshots: dict[str, Snapshot] = {}
+        # Shared immutable catalog anchor layers keyed by file name.  Every
+        # v2 snapshot view references one of these objects; layers are shared
+        # across all snapshots whose deltas anchor at the same revision.
+        self.layers: dict[str, Any] = {}
         self.tx_envelopes: dict[str, dict[str, Any]] = {}
         self._wal_seq = 1
         self._tx_count = 0
@@ -90,24 +119,40 @@ class Engine:
 
     # ------------------------------------------------------------------ lifecycle
 
+    @property
+    def revision(self) -> int:
+        """Current committed revision (cheap read used by HTTP headers)."""
+        return self.state.rev
+
     def close(self) -> None:
         self.repo_lock.release()
 
     def _reload_snapshots(self) -> None:
+        """Load valid snapshot views and their shared anchor layers from disk.
+
+        Recovery has already purged half-written/invalid snapshot directories
+        and orphan/corrupt layers; this only materialises the readable set.
+        """
         self.snapshots.clear()
-        for sid in self.snap_store.list_snapshot_ids():
-            try:
-                manifest = self.snap_store.load_manifest(sid)
-                pins = {
-                    p["sha256"]
-                    for p in manifest.get("packages", [])
-                    if isinstance(p.get("sha256"), str)
-                }
-                self.snapshots[sid] = Snapshot(sid, manifest, pins)
-            except Exception:
-                # A broken snapshot manifest must not prevent the service from
-                # starting; its directory is reported via storage stats.
-                continue
+        scan = scan_snapshots(self.paths)
+        self.layers = dict(scan.layers)
+        for view in scan.views:
+            self.snapshots[view.sid] = Snapshot(view.sid, view)
+
+    def _prune_layers_locked(self) -> list[str]:
+        """Delete anchor layers no longer referenced by any open snapshot."""
+        referenced = {
+            snap.view.layer_name()
+            for snap in self.snapshots.values()
+            if snap.view.fmt == "v2" and snap.view.layer is not None
+        }
+        removed: list[str] = []
+        for name in list(self.layers):
+            if name not in referenced:
+                layer = self.layers.pop(name)
+                self.layer_store.delete(layer)
+                removed.append(name)
+        return removed
 
     def health(self) -> dict[str, Any]:
         with self._lock:
@@ -271,14 +316,60 @@ class Engine:
 
     # ------------------------------------------------------------------ snapshots
 
+    def _select_anchor_locked(self):
+        """Pick the newest loaded shared layer to delta against, or None."""
+        if not self.layers:
+            return None
+        return max(self.layers.values(), key=lambda layer: (layer.rev, layer.name))
+
     def create_snapshot(self, label: str | None = None) -> Snapshot:
         with self._lock:
             rev = self.state.rev
             records = self.state.active_records()
+            created_at = utc_now()
             sid = f"snap-{rev:06d}-{secrets.token_hex(4)}"
-            manifest = self.snap_store.create(sid, rev, records, label or "")
-            pins = {p["sha256"] for p in manifest["packages"]}
-            snap = Snapshot(sid, manifest, pins)
+
+            anchor = self._select_anchor_locked()
+            changes, overlay = catalog_changes(
+                anchor.graph if anchor is not None else {}, records
+            )
+
+            # First snapshot, or a delta that grew too large: materialise one
+            # shared full-catalog anchor at this revision and store an empty
+            # delta.  Otherwise the snapshot document only carries the changed
+            # coordinates, so its on-disk and resident size are independent
+            # of the unchanged package count.
+            if anchor is None or len(changes) > MAX_DELTA_CHANGES:
+                layer = self.layer_store.write(rev, records, now=created_at)
+                self.layers[layer.name] = layer
+                anchor = layer
+                changes = []
+                overlay = {}
+
+            doc = {
+                "fmt": "artrepo-snapshot/2",
+                "snapshot_id": sid,
+                "revision": rev,
+                "label": label or "",
+                "created_at": created_at,
+                "package_count": len(records),
+                "storage": "delta",
+                "anchor": {"layer": anchor.name, "revision": anchor.rev},
+                "changes": changes,
+            }
+            write_v2_doc(self.paths, sid, doc)
+
+            view = SnapshotView(
+                sid=sid,
+                revision=rev,
+                label=label or "",
+                created_at=created_at,
+                fmt="v2",
+                package_count=len(records),
+                layer=anchor,
+                overlay=overlay,
+            )
+            snap = Snapshot(sid, view)
             self.snapshots[sid] = snap
             return snap
 
@@ -288,22 +379,18 @@ class Engine:
                 self.snapshots.values(), key=lambda s: s.id)]
 
     def get_snapshot(self, sid: str) -> Snapshot:
+        validate_snapshot_id(sid)
         with self._lock:
             snap = self.snapshots.get(sid)
         if snap is None:
             raise NotFound(f"snapshot {sid!r} does not exist or was closed")
         return snap
 
-    def _snapshot_graph(self, snap: Snapshot) -> dict[Coord, PackageRecord]:
-        graph: dict[Coord, PackageRecord] = {}
-        for p in snap.manifest.get("packages", []):
-            rec = PackageRecord.from_dict(p)
-            graph[rec.coord] = rec
-        return graph
-
     def resolve_snapshot(self, sid: str, name: str, version: str) -> dict[str, Any]:
         snap = self.get_snapshot(sid)
-        graph = self._snapshot_graph(snap)
+        # The overlay graph is immutable and shared-base safe; build the
+        # closure directly without re-parsing the whole catalog.
+        graph = snap.view.graph()
         root = (name, version)
         closure = transitive_closure(graph, root)
         return {
@@ -315,10 +402,12 @@ class Engine:
             "packages": [r.to_dict() for r in closure],
         }
 
+    def snapshot_catalog(self, sid: str) -> dict[str, Any]:
+        return self.get_snapshot(sid).manifest
+
     def snapshot_record(self, sid: str, name: str, version: str) -> PackageRecord:
         snap = self.get_snapshot(sid)
-        graph = self._snapshot_graph(snap)
-        rec = graph.get((name, version))
+        rec = snap.view.record((name, version))
         if rec is None:
             raise NotFound(
                 f"package {name}@{version} is not visible in snapshot {sid} "
@@ -327,11 +416,15 @@ class Engine:
         return rec
 
     def close_snapshot(self, sid: str) -> dict[str, Any]:
+        validate_snapshot_id(sid)
         with self._lock:
             snap = self.snapshots.pop(sid, None)
             if snap is None:
                 raise NotFound(f"snapshot {sid!r} does not exist or was closed")
             self.snap_store.delete(sid)
+            # Drop shared anchor layers that no open snapshot references; the
+            # blob bytes themselves are reclaimed by the next pin-aware GC.
+            self._prune_layers_locked()
             return {"closed": sid, "revision": snap.revision}
 
     # ------------------------------------------------------------------ maintenance
@@ -355,15 +448,23 @@ class Engine:
             pinned: set[str] = set()
             pin_map: dict[str, list[str]] = {}
             for sid, snap in self.snapshots.items():
-                pinned |= snap.pins
-                pin_map[sid] = sorted(snap.pins)
+                shas = snap.pins
+                pinned |= shas
+                pin_map[sid] = sorted(shas)
             referenced = {r.sha256 for r in records} | pinned
             gc_report = garbage_collect(self.paths, referenced)
+            removed_layers = self._prune_layers_locked()
             return {
                 "ok": True,
                 "revision": rev,
                 "open_snapshots": len(self.snapshots),
                 "pinned_sha_count": len(pinned),
+                "snapshot_layers": [
+                    {"name": layer.name, "revision": layer.rev,
+                     "packages": len(layer.graph), "bytes": layer.bytes_size()}
+                    for layer in sorted(self.layers.values(), key=lambda l: l.name)
+                ],
+                "pruned_layers": removed_layers,
                 "wal_checkpointed": True,
                 "wal_bytes_before_checkpoint": wal_before,
                 "index": index_report,
@@ -417,6 +518,19 @@ class Engine:
                     "anomalies": len(scan.anomalies),
                 },
                 "index_segments": self.index.list_segments(),
+                "snapshot_layers": [
+                    {
+                        "name": layer.name,
+                        "revision": layer.rev,
+                        "packages": len(layer.graph),
+                        "bytes": layer.bytes_size(),
+                        "referenced_by": sorted(
+                            sid for sid, snap in self.snapshots.items()
+                            if snap.view.layer_name() == layer.name
+                        ),
+                    }
+                    for layer in sorted(self.layers.values(), key=lambda l: l.name)
+                ],
                 "packages": {
                     "blob_count": len(blobs),
                     "bytes": blob_bytes,
